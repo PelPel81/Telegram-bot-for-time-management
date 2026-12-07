@@ -1,0 +1,31 @@
+[Unit]
+Description=UrFU Study Assistant Service (aiogram + Telethon + APScheduler)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=urfu
+Group=urfu
+WorkingDirectory=/opt/urfu-assistant
+EnvironmentFile=/opt/urfu-assistant/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/urfu-assistant/.venv/bin/python -m urfu_assistant.main
+
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+# Protect neighboring Docker containers (e.g. 3x-ui) on 2 GB RAM / 1 vCPU VPS
+MemoryAccounting=yes
+MemoryHigh=700M
+MemoryMax=950M
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/urfu-assistant
+
+[Install]
+WantedBy=multi-user.target

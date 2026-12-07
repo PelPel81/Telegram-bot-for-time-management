@@ -1,0 +1,2 @@
+[console_scripts]
+urfu-assistant = urfu_assistant.main:run
