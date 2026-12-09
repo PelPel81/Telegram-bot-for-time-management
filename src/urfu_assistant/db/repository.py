@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS events (
     location TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     details TEXT NOT NULL DEFAULT '',
+    is_archived INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 
@@ -44,10 +45,18 @@ CREATE TABLE IF NOT EXISTS materials (
     source_url TEXT NOT NULL DEFAULT '',
     content_text TEXT NOT NULL,
     content_hash TEXT NOT NULL,
+    is_archived INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_materials_course ON materials(course_name);
+
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT NOT NULL,
+    is_archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS processed_hashes (
     content_hash TEXT PRIMARY KEY,
@@ -76,8 +85,19 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        await self._migrate_schema()
         await self._conn.commit()
         logger.info("SQLite database initialized at %s", self.db_path)
+
+    async def _migrate_schema(self) -> None:
+        for table in ("events", "materials"):
+            async with self.conn.execute(f"PRAGMA table_info({table})") as cursor:
+                cols = {row["name"] for row in await cursor.fetchall()}
+            if "is_archived" not in cols:
+                await self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0"
+                )
+                logger.info("Migrated table '%s': added is_archived column", table)
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -199,7 +219,7 @@ class Database:
         end_dt: datetime,
         include_undated: bool = False,
     ) -> list[EventRecord]:
-        """Return events whose `start_time` falls within `[start_dt, end_dt]`."""
+        """Return active events whose `start_time` falls within `[start_dt, end_dt]`."""
         start_iso = normalize_iso_ekb(start_dt)
         end_iso = normalize_iso_ekb(end_dt)
 
@@ -207,14 +227,16 @@ class Database:
             sql = """
                 SELECT external_id, title, category, start_time, end_time, location, source, details
                 FROM events
-                WHERE (start_time >= ? AND start_time <= ?) OR start_time IS NULL
+                WHERE is_archived = 0
+                  AND ((start_time >= ? AND start_time <= ?) OR start_time IS NULL)
                 ORDER BY CASE WHEN start_time IS NULL THEN 1 ELSE 0 END, start_time ASC
             """
         else:
             sql = """
                 SELECT external_id, title, category, start_time, end_time, location, source, details
                 FROM events
-                WHERE start_time >= ? AND start_time <= ?
+                WHERE is_archived = 0
+                  AND start_time >= ? AND start_time <= ?
                 ORDER BY start_time ASC
             """
         async with self.conn.execute(sql, (start_iso, end_iso)) as cursor:
@@ -229,7 +251,8 @@ class Database:
         sql = """
             SELECT external_id, title, category, start_time, end_time, location, source, details
             FROM events
-            WHERE (start_time >= ? AND start_time <= ?) OR start_time IS NULL
+            WHERE is_archived = 0
+              AND ((start_time >= ? AND start_time <= ?) OR start_time IS NULL)
             ORDER BY CASE WHEN start_time IS NULL THEN 1 ELSE 0 END, start_time ASC
             LIMIT ?
         """
@@ -237,13 +260,8 @@ class Database:
             rows = await cursor.fetchall()
         return [EventRecord(**dict(row)) for row in rows]
 
-        if self._conn is None:
-            raise RuntimeError("Database is not connected. Call await db.connect() first.")
-        return self._conn
-
-
     # ------------------------------------------------------------------
-    # Materials
+    # Materials & Semester Archiving
     # ------------------------------------------------------------------
     async def upsert_material(self, material: MaterialRecord) -> bool:
         """Upsert extracted document text by `external_id`. Returns True if inserted/updated."""
@@ -268,6 +286,7 @@ class Database:
                 source_url = excluded.source_url,
                 content_text = excluded.content_text,
                 content_hash = excluded.content_hash,
+                is_archived = 0,
                 updated_at = excluded.updated_at
             """,
             (
@@ -286,17 +305,22 @@ class Database:
     async def search_materials(
         self,
         query: str,
-        limit: int = 5,
-        max_chars_per_doc: int = 3500,
+        limit: int = 6,
+        max_chars_per_doc: int = 15000,
     ) -> list[MaterialRecord]:
-        """Lightweight keyword search over stored materials for Q&A context."""
+        """Keyword and stem search over active (non-archived) materials."""
         tokens = [
             tok.lower()
             for tok in re.findall(r"[0-9A-Za-zА-Яа-яЁё]{3,}", query)
         ]
 
         async with self.conn.execute(
-            "SELECT external_id, course_name, title, source_url, content_text, content_hash FROM materials"
+            """
+            SELECT external_id, course_name, title, source_url, content_text, content_hash
+            FROM materials
+            WHERE is_archived = 0
+            ORDER BY id DESC
+            """
         ) as cursor:
             rows = await cursor.fetchall()
 
@@ -306,7 +330,16 @@ class Database:
         scored: list[tuple[int, aiosqlite.Row]] = []
         for row in rows:
             haystack = f"{row['course_name']} {row['title']} {row['content_text']}".lower()
-            score = sum(haystack.count(tok) for tok in tokens) if tokens else 1
+            if not tokens:
+                score = 1
+            else:
+                score = 0
+                for tok in tokens:
+                    exact = haystack.count(tok)
+                    if exact:
+                        score += exact * 3
+                    elif len(tok) >= 5:
+                        score += haystack.count(tok[:4])
             if score > 0:
                 scored.append((score, row))
 
@@ -331,6 +364,93 @@ class Database:
                 )
             )
         return results
+
+    async def list_materials(self) -> list[dict]:
+        async with self.conn.execute(
+            """
+            SELECT id, course_name, title, length(content_text) AS chars, is_archived
+            FROM materials
+            ORDER BY is_archived ASC, course_name ASC, id ASC
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def set_archive_status(self, target: str, archived: bool) -> tuple[int, int]:
+        """Archive or restore materials (by numeric ID or course/title substring) and matching events."""
+        flag = 1 if archived else 0
+        cleaned = target.strip()
+        if not cleaned:
+            return 0, 0
+
+        if cleaned.isdigit():
+            cur = await self.conn.execute(
+                "UPDATE materials SET is_archived = ? WHERE id = ?",
+                (flag, int(cleaned)),
+            )
+            await self.conn.commit()
+            return cur.rowcount, 0
+
+        pattern = f"%{cleaned}%"
+        cur_mat = await self.conn.execute(
+            """
+            UPDATE materials
+            SET is_archived = ?
+            WHERE course_name LIKE ? COLLATE NOCASE OR title LIKE ? COLLATE NOCASE
+            """,
+            (flag, pattern, pattern),
+        )
+        cur_ev = await self.conn.execute(
+            """
+            UPDATE events
+            SET is_archived = ?
+            WHERE title LIKE ? COLLATE NOCASE OR details LIKE ? COLLATE NOCASE
+            """,
+            (flag, pattern, pattern),
+        )
+        await self.conn.commit()
+        return cur_mat.rowcount, cur_ev.rowcount
+
+    async def archive_undated_events(self) -> int:
+        cur = await self.conn.execute(
+            "UPDATE events SET is_archived = 1 WHERE start_time IS NULL AND is_archived = 0"
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Personal Notes
+    # ------------------------------------------------------------------
+    async def add_note(self, content: str) -> int:
+        now_iso = now_ekb().isoformat(timespec="seconds")
+        cur = await self.conn.execute(
+            "INSERT INTO notes (content, is_archived, created_at) VALUES (?, 0, ?)",
+            (content.strip(), now_iso),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def get_active_notes(self, limit: int = 50) -> list[dict]:
+        async with self.conn.execute(
+            """
+            SELECT id, content, created_at
+            FROM notes
+            WHERE is_archived = 0
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def delete_note(self, note_id: int) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE notes SET is_archived = 1 WHERE id = ? AND is_archived = 0",
+            (note_id,),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # Processed hashes & KV state
