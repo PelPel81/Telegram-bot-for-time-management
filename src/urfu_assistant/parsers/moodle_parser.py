@@ -9,6 +9,7 @@ Safety guarantees against accidental quiz/exam starts:
 from __future__ import annotations
 
 import logging
+import os
 import re
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -31,7 +32,6 @@ FORBIDDEN_MOODLE_PATTERNS: tuple[str, ...] = (
 )
 
 ELEARN_KEYWORDS: tuple[str, ...] = (
-    "Экзамен",
     "экзамен",
     "экзамену",
     "вопросы",
@@ -39,12 +39,8 @@ ELEARN_KEYWORDS: tuple[str, ...] = (
     "зачет",
     "зачёт",
     "презентация",
-    "Презентация",
-    "Презентации",
     "презентации",
     "лекции",
-    "Лекции",
-    "Лекция",
     "лекция",
 )
 
@@ -74,6 +70,10 @@ def matches_elearn_keywords(text: str) -> bool:
     return any(kw in lowered for kw in ELEARN_KEYWORDS)
 
 
+def _parse_course_ids_env(raw: str) -> set[int]:
+    return {int(match) for match in re.findall(r"\d+", raw)}
+
+
 class MoodleParser:
     """Unified httpx + BeautifulSoup4 (lxml) parser for elearn, exam1, and exam2."""
 
@@ -83,11 +83,16 @@ class MoodleParser:
         sso_manager: SSOManager,
         llm: LLMService,
         elearn_course_ids: list[int] | None = None,
+        elearn_ignore_course_ids: list[int] | None = None,
     ) -> None:
         self.db = db
         self.sso = sso_manager
         self.llm = llm
         self.elearn_course_ids = elearn_course_ids or []
+
+        ignore_ids = set(elearn_ignore_course_ids or [])
+        ignore_ids.update(_parse_course_ids_env(os.getenv("ELEARN_IGNORE_COURSE_IDS", "")))
+        self.elearn_ignore_course_ids: set[int] = ignore_ids
 
     async def safe_get(
         self,
@@ -145,12 +150,14 @@ class MoodleParser:
         client: httpx.AsyncClient,
         base_url: str,
         fallback_ids: list[int] | None = None,
+        ignore_ids: set[int] | None = None,
     ) -> tuple[list[tuple[int, str, str]], bool]:
-        """Discover enrolled courses from `/my/` and merge with optional fallback IDs."""
+        """Discover enrolled courses from `/my/`, merge fallback IDs, and filter ignored IDs."""
         resp = await self.safe_get(client, f"{base_url}/my/")
         if self.sso.is_auth_expired(resp):
             return [], True
 
+        ignored = ignore_ids or set()
         soup = BeautifulSoup(resp.text, "lxml")
         courses_map: dict[int, tuple[str, str]] = {}
 
@@ -160,12 +167,16 @@ class MoodleParser:
             if not match:
                 continue
             cid = int(match.group(1))
+            if cid in ignored:
+                continue
             title = a.get_text(" ", strip=True) or f"Курс {cid}"
             full_url = urljoin(base_url, href)
             if cid not in courses_map or len(title) > len(courses_map[cid][0]):
                 courses_map[cid] = (title, full_url)
 
         for cid in fallback_ids or []:
+            if cid in ignored:
+                continue
             if cid not in courses_map:
                 courses_map[cid] = (f"Курс {cid}", f"{base_url}/course/view.php?id={cid}")
 
@@ -173,14 +184,25 @@ class MoodleParser:
         return courses, False
 
     async def _sync_elearn(self, client: httpx.AsyncClient) -> tuple[int, bool]:
-        """Parse only exam/lecture-related blocks & downloadable files from elearn.urfu.ru."""
+        """Parse exam/lecture-related blocks, folders, and files from elearn.urfu.ru."""
         courses, expired = await self._discover_courses(
-            client, ELEARN_BASE, fallback_ids=self.elearn_course_ids
+            client,
+            ELEARN_BASE,
+            fallback_ids=self.elearn_course_ids,
+            ignore_ids=self.elearn_ignore_course_ids,
         )
         if expired:
             return 0, True
 
-        logger.info("elearn.urfu.ru courses to inspect: %d", len(courses))
+        if self.elearn_ignore_course_ids:
+            logger.info(
+                "elearn.urfu.ru courses to inspect: %d (ignored IDs: %s)",
+                len(courses),
+                sorted(self.elearn_ignore_course_ids),
+            )
+        else:
+            logger.info("elearn.urfu.ru courses to inspect: %d", len(courses))
+
         saved_materials = 0
 
         for cid, course_name, course_url in courses:
@@ -194,19 +216,47 @@ class MoodleParser:
                     course_name = page_h1.get_text(" ", strip=True)
 
                 resource_links: list[tuple[str, str]] = []
+                folder_links: list[tuple[str, str]] = []
                 sections = soup.select("li.section, .course-section, div.content") or [soup]
                 for section in sections:
                     sec_heading_el = section.select_one("h2, h3, .sectionname")
                     sec_heading = sec_heading_el.get_text(" ", strip=True) if sec_heading_el else ""
                     sec_matches = matches_elearn_keywords(sec_heading)
 
-                    for a in section.select("a[href*='mod/resource/view.php']"):
+                    for a in section.select("a[href*='mod/resource/view.php'], a[href*='pluginfile.php']"):
+                        link_text = a.get_text(" ", strip=True)
+                        href = a.get("href") or ""
+                        if not href or "/user/icon/" in href or "/theme/" in href:
+                            continue
+                        if sec_matches or matches_elearn_keywords(link_text):
+                            resource_links.append((link_text or "Материал", urljoin(ELEARN_BASE, href)))
+
+                    for a in section.select("a[href*='mod/folder/view.php']"):
                         link_text = a.get_text(" ", strip=True)
                         href = a.get("href") or ""
                         if not href:
                             continue
                         if sec_matches or matches_elearn_keywords(link_text):
-                            resource_links.append((link_text or "Материал", urljoin(ELEARN_BASE, href)))
+                            folder_links.append((link_text or "Папка", urljoin(ELEARN_BASE, href)))
+
+                seen_folders: set[str] = set()
+                for folder_title, folder_url in folder_links:
+                    if folder_url in seen_folders:
+                        continue
+                    seen_folders.add(folder_url)
+                    f_resp = await self.safe_get(client, folder_url)
+                    if self.sso.is_auth_expired(f_resp):
+                        return saved_materials, True
+                    if f_resp.status_code >= 400:
+                        continue
+                    f_soup = BeautifulSoup(f_resp.text, "lxml")
+                    f_main = f_soup.select_one("#region-main, [role='main']") or f_soup
+                    for fa in f_main.select("a[href*='pluginfile.php']"):
+                        f_href = fa.get("href") or ""
+                        if not f_href or "/user/icon/" in f_href or "/theme/" in f_href:
+                            continue
+                        f_name = fa.get_text(" ", strip=True) or "Файл"
+                        resource_links.append((f"{folder_title} — {f_name}", urljoin(str(f_resp.url), f_href)))
 
                 seen_urls: set[str] = set()
                 for res_title, res_url in resource_links:
